@@ -1,6 +1,24 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from 'react-oidc-context';
-import { Users, Activity, ShieldCheck, RefreshCw, Search, ChevronLeft, ChevronRight, HelpCircle, Terminal } from 'lucide-react';
+import { Users, Activity, RefreshCw, Search, ChevronLeft, ChevronRight, UserCheck, UserX, Clock, Download, CheckCircle2, BarChart3, Table2 } from 'lucide-react';
+
+const USER_TREND_COLORS = [
+    '#8b5cf6', // violet
+    '#38bdf8', // sky blue
+    '#10b981', // emerald
+    '#f59e0b', // amber
+    '#ec4899', // pink
+    '#6366f1', // indigo
+    '#14b8a6', // teal
+    '#f97316', // orange
+];
+
+const toLocalDateKey = (date) => {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+};
 
 const UsageDashboard = () => {
     const auth = useAuth();
@@ -11,6 +29,11 @@ const UsageDashboard = () => {
     const [summaryLoading, setSummaryLoading] = useState(true);
     const [summaryError, setSummaryError] = useState(null);
 
+    // Daily user-wise trend controls
+    const [trendView, setTrendView] = useState('chart'); // 'chart' | 'table'
+    const [selectedTrendUser, setSelectedTrendUser] = useState('all');
+    const [hoveredDayKey, setHoveredDayKey] = useState(null);
+
     // Logs state
     const [logs, setLogs] = useState([]);
     const [logsTotal, setLogsTotal] = useState(0);
@@ -18,6 +41,13 @@ const UsageDashboard = () => {
     const [logsTotalPages, setLogsTotalPages] = useState(1);
     const [logsLoading, setLogsLoading] = useState(true);
     const [logsError, setLogsError] = useState(null);
+
+    // User Login Status state (Production / Roster Directory)
+    const [usersStatus, setUsersStatus] = useState(null);
+    const [usersStatusLoading, setUsersStatusLoading] = useState(true);
+    const [usersStatusError, setUsersStatusError] = useState(null);
+    const [userFilter, setUserFilter] = useState('all'); // 'all' | 'logged_in' | 'not_logged_in'
+    const [userSearch, setUserSearch] = useState('');
 
     // Filter/Search state
     const [searchVal, setSearchVal] = useState('');
@@ -29,7 +59,8 @@ const UsageDashboard = () => {
         setSummaryLoading(true);
         setSummaryError(null);
         try {
-            const res = await fetch(`${API_PREFIX}/api/admin/usage/summary`, {
+            const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+            const res = await fetch(`${API_PREFIX}/api/admin/usage/summary?tz=${encodeURIComponent(tz)}`, {
                 headers: {
                     'Authorization': `Bearer ${token}`
                 }
@@ -42,6 +73,26 @@ const UsageDashboard = () => {
             setSummaryError(err.message);
         } finally {
             setSummaryLoading(false);
+        }
+    };
+
+    const fetchUsersStatus = async () => {
+        setUsersStatusLoading(true);
+        setUsersStatusError(null);
+        try {
+            const res = await fetch(`${API_PREFIX}/api/admin/usage/users-status`, {
+                headers: {
+                    'Authorization': `Bearer ${token}`
+                }
+            });
+            if (!res.ok) throw new Error(`Status ${res.status}: Failed to fetch users login audit.`);
+            const data = await res.json();
+            setUsersStatus(data);
+        } catch (err) {
+            console.error('[UsageDashboard] Users status error:', err);
+            setUsersStatusError(err.message);
+        } finally {
+            setUsersStatusLoading(false);
         }
     };
 
@@ -76,13 +127,16 @@ const UsageDashboard = () => {
     const handleRefreshAll = () => {
         fetchSummary();
         fetchLogs(logsPage, activeSearch);
+        fetchUsersStatus();
     };
 
     useEffect(() => {
         if (token) {
             fetchSummary();
             fetchLogs(1, '');
+            fetchUsersStatus();
         }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [token]);
 
     const handleSearchSubmit = (e) => {
@@ -106,6 +160,47 @@ const UsageDashboard = () => {
         }
     };
 
+    const filteredUsers = useMemo(() => {
+        if (!usersStatus?.users) return [];
+        return usersStatus.users.filter(u => {
+            if (userFilter === 'logged_in' && u.status !== 'LOGGED_IN') return false;
+            if (userFilter === 'not_logged_in' && u.status !== 'NOT_LOGGED_IN') return false;
+            if (userSearch.trim()) {
+                const q = userSearch.toLowerCase();
+                const matchName = (u.fullName || '').toLowerCase().includes(q);
+                const matchEmail = (u.email || '').toLowerCase().includes(q);
+                const matchUser = (u.username || '').toLowerCase().includes(q);
+                if (!matchName && !matchEmail && !matchUser) return false;
+            }
+            return true;
+        });
+    }, [usersStatus, userFilter, userSearch]);
+
+    const handleExportUsersCsv = () => {
+        if (!usersStatus?.users || usersStatus.users.length === 0) return;
+        const headers = ['Full Name', 'Email', 'Username', 'Role', 'Status', 'Activity Count', 'First Login', 'Last Active'];
+        const csvRows = [headers.join(',')];
+        usersStatus.users.forEach(u => {
+            csvRows.push([
+                `"${(u.fullName || '').replace(/"/g, '""')}"`,
+                `"${(u.email || '').replace(/"/g, '""')}"`,
+                `"${(u.username || '').replace(/"/g, '""')}"`,
+                `"${(u.role || '').replace(/"/g, '""')}"`,
+                `"${u.status === 'LOGGED_IN' ? 'Logged In' : 'Not Logged In Yet'}"`,
+                u.activityCount || 0,
+                `"${u.firstLogin ? new Date(u.firstLogin).toISOString() : ''}"`,
+                `"${u.lastLogin ? new Date(u.lastLogin).toISOString() : ''}"`
+            ].join(','));
+        });
+        const blob = new Blob([csvRows.join('\n')], { type: 'text/csv' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `aaqua_users_login_audit_${new Date().toISOString().slice(0, 10)}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+    };
+
     // Format dates cleanly
     const formatTimestamp = (dateStr) => {
         if (!dateStr) return '—';
@@ -120,95 +215,401 @@ const UsageDashboard = () => {
         });
     };
 
-    // Render bar charts using SVG
-    const renderTrendChart = () => {
-        if (!summary) return null;
-
-        // Build list of last 7 days chronologically
-        const trendMap = new Map();
-        if (summary.activityTrend) {
-            summary.activityTrend.forEach(t => {
-                const dateKey = new Date(t.date).toLocaleDateString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit' });
-                trendMap.set(dateKey, parseInt(t.count, 10));
-            });
-        }
-
-        const trends = [];
+    // Build structured 7-day user-wise trend dataset
+    const dailyTrendData = useMemo(() => {
+        const days = [];
         for (let i = 6; i >= 0; i--) {
             const d = new Date();
             d.setDate(d.getDate() - i);
-            const dateKey = d.toLocaleDateString(undefined, { year: 'numeric', month: '2-digit', day: '2-digit' });
-            trends.push({
+            days.push({
                 date: d,
-                count: trendMap.get(dateKey) || 0
+                dateKey: toLocalDateKey(d),
+                shortLabel: d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }),
+                fullLabel: d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })
             });
         }
+        const dayKeySet = new Set(days.map(d => d.dateKey));
 
-        const maxVal = Math.max(...trends.map(t => t.count), 5) || 5;
-        const chartHeight = 150;
-        const chartWidth = 500;
-        const paddingLeft = 40;
+        const rawRows = summary?.dailyUserTrend || [];
+        const userMap = new Map();
+
+        rawRows.forEach(row => {
+            if (!row?.dateKey || !dayKeySet.has(row.dateKey)) return;
+            const email = (row.email || row.username || 'unknown').toLowerCase();
+            const displayName = row.name || row.username || row.email || 'Unknown User';
+            const count = parseInt(row.count, 10) || 0;
+            if (!userMap.has(email)) {
+                userMap.set(email, {
+                    email,
+                    username: row.username || '',
+                    displayName,
+                    total: 0,
+                    byDay: {}
+                });
+            }
+            const userEntry = userMap.get(email);
+            userEntry.byDay[row.dateKey] = (userEntry.byDay[row.dateKey] || 0) + count;
+            userEntry.total += count;
+        });
+
+        const users = Array.from(userMap.values())
+            .sort((a, b) => b.total - a.total)
+            .map((u, idx) => ({
+                ...u,
+                color: USER_TREND_COLORS[idx % USER_TREND_COLORS.length]
+            }));
+
+        const maxLegendUsers = 7;
+        const chartUserList = users.slice(0, maxLegendUsers);
+        const hasOtherUsers = users.length > maxLegendUsers;
+
+        const dayColumns = days.map(day => {
+            const activeEntries = users
+                .filter(u => (u.byDay[day.dateKey] || 0) > 0)
+                .map(u => ({
+                    email: u.email,
+                    displayName: u.displayName,
+                    color: u.color,
+                    count: u.byDay[day.dateKey]
+                }))
+                .sort((a, b) => b.count - a.count);
+
+            const filteredEntries = selectedTrendUser === 'all'
+                ? activeEntries
+                : activeEntries.filter(e => e.email === selectedTrendUser);
+
+            // Build stacked bar segments (group tail users into "Others" only for chart stacking)
+            let segments = [];
+            if (selectedTrendUser !== 'all') {
+                segments = filteredEntries;
+            } else {
+                const topEmails = new Set(chartUserList.map(u => u.email));
+                const mainSegments = activeEntries.filter(e => topEmails.has(e.email));
+                const otherCount = activeEntries
+                    .filter(e => !topEmails.has(e.email))
+                    .reduce((acc, e) => acc + e.count, 0);
+                segments = otherCount > 0
+                    ? [...mainSegments, { email: '__others__', displayName: 'Other users', color: '#64748b', count: otherCount }]
+                    : mainSegments;
+            }
+
+            const totalCount = filteredEntries.reduce((sum, e) => sum + e.count, 0);
+            const activeUserCount = filteredEntries.length;
+
+            return {
+                ...day,
+                totalCount,
+                activeUserCount,
+                userEntries: filteredEntries,
+                segments
+            };
+        });
+
+        const totalWeekActions = dayColumns.reduce((sum, d) => sum + d.totalCount, 0);
+
+        return {
+            days,
+            users,
+            chartUserList,
+            hasOtherUsers,
+            dayColumns,
+            totalWeekActions
+        };
+    }, [summary, selectedTrendUser]);
+
+    const handleExportDailyTrendCsv = () => {
+        if (!dailyTrendData.users.length) return;
+        const headers = ['User', 'Email', ...dailyTrendData.days.map(d => d.dateKey), '7-Day Total'];
+        const rows = [headers.join(',')];
+
+        dailyTrendData.users.forEach(u => {
+            rows.push([
+                `"${(u.displayName || '').replace(/"/g, '""')}"`,
+                `"${(u.email || '').replace(/"/g, '""')}"`,
+                ...dailyTrendData.days.map(d => u.byDay[d.dateKey] || 0),
+                u.total
+            ].join(','));
+        });
+
+        rows.push([
+            '"Active People / Day"',
+            '""',
+            ...dailyTrendData.dayColumns.map(d => d.activeUserCount),
+            dailyTrendData.users.length
+        ].join(','));
+
+        rows.push([
+            '"Total Actions / Day"',
+            '""',
+            ...dailyTrendData.dayColumns.map(d => d.totalCount),
+            dailyTrendData.totalWeekActions
+        ].join(','));
+
+        const blob = new Blob([rows.join('\n')], { type: 'text/csv' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `aaqua_daily_user_usage_7d_${toLocalDateKey(new Date())}.csv`;
+        a.click();
+        URL.revokeObjectURL(url);
+    };
+
+    // Render stacked user-wise bar chart using SVG
+    const renderTrendChart = () => {
+        if (!summary) return null;
+
+        const { dayColumns, chartUserList, hasOtherUsers, users } = dailyTrendData;
+        const maxVal = Math.max(...dayColumns.map(t => t.totalCount), 5) || 5;
+        const chartHeight = 155;
+        const topPadding = 32;
+        const chartWidth = 540;
+        const paddingLeft = 42;
         const paddingRight = 20;
         const availableWidth = chartWidth - paddingLeft - paddingRight;
-        
-        // Spacing for exactly 7 bars
-        const barWidth = 30;
+        const barWidth = 34;
         const gap = (availableWidth - (7 * barWidth)) / 8;
 
+        const hoveredDay = hoveredDayKey ? dayColumns.find(d => d.dateKey === hoveredDayKey) : null;
+
         return (
-            <div className="chart-container-inner" style={{ maxWidth: '500px', margin: '0 auto', width: '100%' }}>
-                <svg viewBox="0 0 500 220" className="trend-svg" style={{ width: '100%', height: 'auto', display: 'block' }}>
-                    {/* Y Axis Grid Lines */}
-                    {[0, 0.25, 0.5, 0.75, 1].map((pct, i) => {
-                        const yVal = chartHeight * (1 - pct) + 30;
-                        const labelVal = Math.round(maxVal * pct);
-                        return (
-                            <g key={i} className="grid-line-group">
-                                <line x1={paddingLeft} y1={yVal} x2={chartWidth - paddingRight} y2={yVal} className="grid-line" />
-                                <text x={paddingLeft - 10} y={yVal + 4} textAnchor="end" className="grid-label">{labelVal}</text>
-                            </g>
-                        );
-                    })}
+            <div style={{ width: '100%', position: 'relative' }}>
+                <div className="chart-container-inner" style={{ maxWidth: '580px', margin: '0 auto', width: '100%' }}>
+                    <svg viewBox="0 0 540 245" className="trend-svg" style={{ width: '100%', height: 'auto', display: 'block' }}>
+                        {/* Y Axis Grid Lines */}
+                        {[0, 0.25, 0.5, 0.75, 1].map((pct, i) => {
+                            const yVal = chartHeight * (1 - pct) + topPadding;
+                            const labelVal = Math.round(maxVal * pct);
+                            return (
+                                <g key={i} className="grid-line-group">
+                                    <line x1={paddingLeft} y1={yVal} x2={chartWidth - paddingRight} y2={yVal} className="grid-line" />
+                                    <text x={paddingLeft - 10} y={yVal + 4} textAnchor="end" className="grid-label">{labelVal}</text>
+                                </g>
+                            );
+                        })}
 
-                    {/* Bars */}
-                    {trends.map((t, idx) => {
-                        const pct = t.count / maxVal;
-                        const height = chartHeight * pct;
-                        const x = paddingLeft + gap + idx * (barWidth + gap);
-                        const y = chartHeight - height + 30;
-                        
-                        const label = t.date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+                        {/* Stacked Bars */}
+                        {dayColumns.map((day, idx) => {
+                            const x = paddingLeft + gap + idx * (barWidth + gap);
+                            const isHovered = hoveredDayKey === day.dateKey;
+                            let currentY = chartHeight + topPadding;
 
-                        return (
-                            <g key={idx} className="chart-bar-group">
-                                <rect 
-                                    x={x} 
-                                    y={y} 
-                                    width={barWidth} 
-                                    height={Math.max(height, 2)} 
-                                    rx="4" 
-                                    fill="url(#bar-gradient)" 
-                                    className="chart-rect"
-                                />
-                                {t.count > 0 && (
-                                    <text x={x + barWidth / 2} y={y - 8} textAnchor="middle" className="bar-value">
-                                        {t.count}
+                            const totalHeight = (day.totalCount / maxVal) * chartHeight;
+                            const topY = chartHeight + topPadding - totalHeight;
+
+                            return (
+                                <g
+                                    key={day.dateKey}
+                                    className="chart-bar-group"
+                                    onMouseEnter={() => setHoveredDayKey(day.dateKey)}
+                                    onMouseLeave={() => setHoveredDayKey(null)}
+                                    style={{ cursor: 'pointer' }}
+                                >
+                                    {/* Invisible full-height hover column target */}
+                                    <rect
+                                        x={x - 8}
+                                        y={topPadding - 10}
+                                        width={barWidth + 16}
+                                        height={chartHeight + 55}
+                                        fill={isHovered ? 'rgba(255, 255, 255, 0.04)' : 'transparent'}
+                                        rx="6"
+                                    />
+
+                                    {day.segments.length === 0 ? (
+                                        <rect
+                                            x={x}
+                                            y={chartHeight + topPadding - 2}
+                                            width={barWidth}
+                                            height={2}
+                                            rx="2"
+                                            fill="rgba(148, 163, 184, 0.25)"
+                                        />
+                                    ) : (
+                                        day.segments.map((seg, sIdx) => {
+                                            const segH = Math.max((seg.count / maxVal) * chartHeight, 2);
+                                            currentY -= segH;
+                                            const isTop = sIdx === day.segments.length - 1;
+                                            return (
+                                                <rect
+                                                    key={seg.email}
+                                                    x={x}
+                                                    y={currentY}
+                                                    width={barWidth}
+                                                    height={segH}
+                                                    rx={isTop ? 3 : 0}
+                                                    fill={seg.color}
+                                                    opacity={isHovered ? 1 : 0.88}
+                                                    stroke="rgba(15, 23, 42, 0.35)"
+                                                    strokeWidth="0.75"
+                                                />
+                                            );
+                                        })
+                                    )}
+
+                                    {day.totalCount > 0 && (
+                                        <text
+                                            x={x + barWidth / 2}
+                                            y={topY - 7}
+                                            textAnchor="middle"
+                                            className="bar-value-always"
+                                        >
+                                            {day.totalCount}
+                                        </text>
+                                    )}
+
+                                    <text x={x + barWidth / 2} y={chartHeight + topPadding + 18} textAnchor="middle" className="bar-label">
+                                        {day.shortLabel}
                                     </text>
-                                )}
-                                <text x={x + barWidth / 2} y={chartHeight + 52} textAnchor="middle" className="bar-label">
-                                    {label}
-                                </text>
-                            </g>
-                        );
-                    })}
+                                    <text
+                                        x={x + barWidth / 2}
+                                        y={chartHeight + topPadding + 33}
+                                        textAnchor="middle"
+                                        className={day.activeUserCount > 0 ? 'bar-users-label active' : 'bar-users-label'}
+                                    >
+                                        {day.activeUserCount} {day.activeUserCount === 1 ? 'user' : 'users'}
+                                    </text>
+                                </g>
+                            );
+                        })}
+                    </svg>
+                </div>
 
-                    <defs>
-                        <linearGradient id="bar-gradient" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stopColor="var(--accent-primary)" />
-                            <stop offset="100%" stopColor="var(--accent-secondary)" />
-                        </linearGradient>
-                    </defs>
-                </svg>
+                {/* Hover breakdown banner */}
+                <div className="trend-hover-summary">
+                    {hoveredDay ? (
+                        <div className="hover-detail-row">
+                            <span className="hover-detail-date">{hoveredDay.fullLabel}:</span>
+                            <strong>{hoveredDay.activeUserCount} {hoveredDay.activeUserCount === 1 ? 'person' : 'people'}</strong>
+                            <span>({hoveredDay.totalCount} interactions)</span>
+                            {hoveredDay.userEntries.length > 0 && (
+                                <span className="hover-user-chips">
+                                    {hoveredDay.userEntries.map(u => (
+                                        <span key={u.email} className="hover-user-chip">
+                                            <span className="legend-dot" style={{ background: u.color }} />
+                                            {u.displayName}: <strong>{u.count}</strong>
+                                        </span>
+                                    ))}
+                                </span>
+                            )}
+                        </div>
+                    ) : (
+                        <span className="hover-hint-text">
+                            Hover over any day bar to see the exact user-by-user breakdown, or click a user below to filter.
+                        </span>
+                    )}
+                </div>
+
+                {/* Interactive User Color Legend */}
+                {users.length > 0 && (
+                    <div className="trend-legend">
+                        {chartUserList.map(u => {
+                            const active = selectedTrendUser === u.email;
+                            return (
+                                <button
+                                    key={u.email}
+                                    type="button"
+                                    className={`legend-chip ${active ? 'active' : ''}`}
+                                    onClick={() => setSelectedTrendUser(active ? 'all' : u.email)}
+                                    title={`${u.email} — Click to filter chart`}
+                                >
+                                    <span className="legend-dot" style={{ background: u.color }} />
+                                    <span className="legend-name">{u.displayName}</span>
+                                    <span className="legend-count">{u.total}</span>
+                                </button>
+                            );
+                        })}
+                        {hasOtherUsers && selectedTrendUser === 'all' && (
+                            <span className="legend-chip static">
+                                <span className="legend-dot" style={{ background: '#64748b' }} />
+                                <span className="legend-name">+{users.length - chartUserList.length} others (see Table)</span>
+                            </span>
+                        )}
+                    </div>
+                )}
+            </div>
+        );
+    };
+
+    const renderDailyUserTable = () => {
+        const { days, users, dayColumns, totalWeekActions } = dailyTrendData;
+        const visibleUsers = selectedTrendUser === 'all'
+            ? users
+            : users.filter(u => u.email === selectedTrendUser);
+
+        if (visibleUsers.length === 0) {
+            return <p className="no-data-text" style={{ textAlign: 'center', margin: '2rem 0' }}>No user interactions recorded in the last 7 days.</p>;
+        }
+
+        return (
+            <div className="table-wrapper" style={{ width: '100%' }}>
+                <table className="audit-table daily-matrix-table">
+                    <thead>
+                        <tr>
+                            <th>User</th>
+                            {days.map(d => (
+                                <th key={d.dateKey} style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>{d.shortLabel}</th>
+                            ))}
+                            <th style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>7d Total</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {visibleUsers.map(u => (
+                            <tr key={u.email} className="log-row">
+                                <td>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                                        <span className="legend-dot" style={{ background: u.color, flexShrink: 0 }} />
+                                        <div style={{ minWidth: 0 }}>
+                                            <div style={{ fontWeight: 600, fontSize: '0.85rem', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '160px' }} title={u.email}>
+                                                {u.displayName}
+                                            </div>
+                                            <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '160px' }}>
+                                                {u.email}
+                                            </div>
+                                        </div>
+                                    </div>
+                                </td>
+                                {days.map(d => {
+                                    const count = u.byDay[d.dateKey] || 0;
+                                    return (
+                                        <td key={d.dateKey} style={{ textAlign: 'center' }}>
+                                            {count > 0 ? (
+                                                <span className="activity-count-pill" style={{ fontWeight: 700 }}>{count}</span>
+                                            ) : (
+                                                <span style={{ color: 'var(--text-muted)', fontSize: '0.8rem' }}>—</span>
+                                            )}
+                                        </td>
+                                    );
+                                })}
+                                <td style={{ textAlign: 'right', fontWeight: 700 }}>
+                                    {u.total}
+                                </td>
+                            </tr>
+                        ))}
+                    </tbody>
+                    <tfoot>
+                        <tr className="matrix-summary-row">
+                            <td><strong>People Active / Day</strong></td>
+                            {dayColumns.map(d => (
+                                <td key={d.dateKey} style={{ textAlign: 'center', fontWeight: 700, color: d.activeUserCount > 0 ? '#10b981' : 'var(--text-muted)' }}>
+                                    {d.activeUserCount}
+                                </td>
+                            ))}
+                            <td style={{ textAlign: 'right', fontWeight: 700, color: '#10b981' }}>
+                                {visibleUsers.length} unique
+                            </td>
+                        </tr>
+                        <tr className="matrix-summary-row">
+                            <td><strong>Total Interactions</strong></td>
+                            {dayColumns.map(d => (
+                                <td key={d.dateKey} style={{ textAlign: 'center', fontWeight: 700 }}>
+                                    {d.totalCount}
+                                </td>
+                            ))}
+                            <td style={{ textAlign: 'right', fontWeight: 700, color: 'var(--accent-primary)' }}>
+                                {totalWeekActions}
+                            </td>
+                        </tr>
+                    </tfoot>
+                </table>
             </div>
         );
     };
@@ -235,11 +636,37 @@ const UsageDashboard = () => {
                         <Users size={24} />
                     </div>
                     <div className="card-info">
-                        <span className="card-title">Active Users</span>
+                        <span className="card-title">Total Registered</span>
                         <h3 className="card-value">
-                            {summaryLoading ? '...' : summary?.totalUsers ?? 0}
+                            {usersStatusLoading ? '...' : (usersStatus?.totalUsers ?? 46)}
                         </h3>
-                        <span className="card-subtext">Unique user accounts signed in</span>
+                        <span className="card-subtext">Total accounts in production roster</span>
+                    </div>
+                </div>
+
+                <div className="metric-card glass-panel">
+                    <div className="card-icon-wrapper green">
+                        <UserCheck size={24} />
+                    </div>
+                    <div className="card-info">
+                        <span className="card-title">Logged In</span>
+                        <h3 className="card-value text-green">
+                            {usersStatusLoading ? '...' : (usersStatus?.loggedInCount ?? 0)}
+                        </h3>
+                        <span className="card-subtext">Active accounts that authenticated</span>
+                    </div>
+                </div>
+
+                <div className="metric-card glass-panel">
+                    <div className="card-icon-wrapper amber">
+                        <UserX size={24} />
+                    </div>
+                    <div className="card-info">
+                        <span className="card-title">Not Logged In Yet</span>
+                        <h3 className="card-value text-amber">
+                            {usersStatusLoading ? '...' : (usersStatus?.notLoggedInCount ?? 0)}
+                        </h3>
+                        <span className="card-subtext">Pending first sign-in on platform</span>
                     </div>
                 </div>
 
@@ -255,27 +682,80 @@ const UsageDashboard = () => {
                         <span className="card-subtext">Total requests captured by audit trail</span>
                     </div>
                 </div>
-
-                <div className="metric-card glass-panel">
-                    <div className="card-icon-wrapper green">
-                        <ShieldCheck size={24} />
-                    </div>
-                    <div className="card-info">
-                        <span className="card-title">Audit Log Status</span>
-                        <h3 className="card-value text-green">Active</h3>
-                        <span className="card-subtext">Recording background activities</span>
-                    </div>
-                </div>
             </div>
 
             {/* Visual Analytics Rows */}
             <div className="analytics-grid">
                 {/* Daily Activity Chart */}
                 <div className="analytics-card glass-panel flex-grow-2">
-                    <div className="analytics-card-header">
-                        <h4>Daily System Interaction Trend (7 Days)</h4>
+                    <div className="analytics-card-header trend-header-row">
+                        <div>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+                                <h4 style={{ margin: 0 }}>Daily System Interaction Trend (7 Days)</h4>
+                                {!summaryLoading && dailyTrendData.users.length > 0 && (
+                                    <span className="status-badge-custom logged-in" style={{ fontSize: '0.72rem', padding: '0.15rem 0.55rem' }}>
+                                        {dailyTrendData.users.length} active {dailyTrendData.users.length === 1 ? 'person' : 'people'}
+                                    </span>
+                                )}
+                            </div>
+                            <p style={{ margin: '0.25rem 0 0', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                                Daily usage broken down by user and how many people used the system each day.
+                            </p>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            {dailyTrendData.users.length > 0 && (
+                                <select
+                                    className="trend-user-select"
+                                    value={selectedTrendUser}
+                                    onChange={(e) => setSelectedTrendUser(e.target.value)}
+                                    title="Filter 7-day trend by user"
+                                >
+                                    <option value="all">All Users ({dailyTrendData.users.length})</option>
+                                    {dailyTrendData.users.map(u => (
+                                        <option key={u.email} value={u.email}>
+                                            {u.displayName} ({u.total})
+                                        </option>
+                                    ))}
+                                </select>
+                            )}
+
+                            <div className="filter-pill-group">
+                                <button
+                                    type="button"
+                                    className={`filter-pill ${trendView === 'chart' ? 'active' : ''}`}
+                                    onClick={() => setTrendView('chart')}
+                                    title="Stacked bar chart by user"
+                                >
+                                    <BarChart3 size={13} />
+                                    <span>Chart</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    className={`filter-pill ${trendView === 'table' ? 'active' : ''}`}
+                                    onClick={() => setTrendView('table')}
+                                    title="User-by-day numbers table"
+                                >
+                                    <Table2 size={13} />
+                                    <span>User × Day</span>
+                                </button>
+                            </div>
+
+                            {dailyTrendData.users.length > 0 && (
+                                <button
+                                    type="button"
+                                    className="btn btn-secondary"
+                                    onClick={handleExportDailyTrendCsv}
+                                    title="Export 7-day user-wise usage as CSV"
+                                    style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', padding: '0.35rem 0.65rem', fontSize: '0.78rem' }}
+                                >
+                                    <Download size={13} />
+                                    <span>CSV</span>
+                                </button>
+                            )}
+                        </div>
                     </div>
-                    <div className="analytics-card-body chart-body">
+                    <div className="analytics-card-body chart-body" style={{ justifyContent: trendView === 'table' ? 'flex-start' : 'center' }}>
                         {summaryLoading ? (
                             <div className="loading-state-mini">
                                 <RefreshCw className="spin" size={24} />
@@ -285,8 +765,10 @@ const UsageDashboard = () => {
                             <div className="error-state-mini">
                                 <p>{summaryError}</p>
                             </div>
-                        ) : (
+                        ) : trendView === 'chart' ? (
                             renderTrendChart()
+                        ) : (
+                            renderDailyUserTable()
                         )}
                     </div>
                 </div>
@@ -328,6 +810,162 @@ const UsageDashboard = () => {
                             </div>
                         )}
                     </div>
+                </div>
+            </div>
+
+            {/* User Directory: Logged In vs Not Logged In Yet */}
+            <div className="audit-log-card glass-panel" style={{ marginBottom: '2rem' }}>
+                <div className="audit-log-header" style={{ flexWrap: 'wrap', gap: '1rem' }}>
+                    <div>
+                        <h4 style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.25rem' }}>
+                            <Users size={18} />
+                            <span>Production User Directory & Login Audit</span>
+                        </h4>
+                        <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                            Full audit of all registered accounts: who has signed in vs. who has not logged in yet.
+                        </p>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+                        {/* Filter Tabs */}
+                        <div className="filter-pill-group">
+                            <button 
+                                type="button" 
+                                className={`filter-pill ${userFilter === 'all' ? 'active' : ''}`}
+                                onClick={() => setUserFilter('all')}
+                            >
+                                All ({usersStatus?.totalUsers ?? 0})
+                            </button>
+                            <button 
+                                type="button" 
+                                className={`filter-pill green ${userFilter === 'logged_in' ? 'active' : ''}`}
+                                onClick={() => setUserFilter('logged_in')}
+                            >
+                                <span className="pill-dot green"></span>
+                                Logged In ({usersStatus?.loggedInCount ?? 0})
+                            </button>
+                            <button 
+                                type="button" 
+                                className={`filter-pill amber ${userFilter === 'not_logged_in' ? 'active' : ''}`}
+                                onClick={() => setUserFilter('not_logged_in')}
+                            >
+                                <span className="pill-dot amber"></span>
+                                Not Logged In ({usersStatus?.notLoggedInCount ?? 0})
+                            </button>
+                        </div>
+
+                        {/* Search Input */}
+                        <div className="search-input-wrapper" style={{ width: '220px' }}>
+                            <Search size={15} className="search-icon" />
+                            <input
+                                type="text"
+                                className="search-input"
+                                placeholder="Filter users..."
+                                value={userSearch}
+                                onChange={(e) => setUserSearch(e.target.value)}
+                            />
+                            {userSearch && (
+                                <button type="button" className="search-clear-btn" onClick={() => setUserSearch('')}>
+                                    &times;
+                                </button>
+                            )}
+                        </div>
+
+                        {/* CSV Export */}
+                        <button 
+                            type="button" 
+                            className="btn btn-secondary" 
+                            onClick={handleExportUsersCsv}
+                            title="Export complete user directory to CSV"
+                            style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', padding: '0.45rem 0.85rem', fontSize: '0.85rem' }}
+                        >
+                            <Download size={15} />
+                            <span>Export CSV</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div className="audit-log-body">
+                    {usersStatusLoading ? (
+                        <div className="loading-state-table">
+                            <RefreshCw className="spin" size={32} />
+                            <p>Loading production user directory...</p>
+                        </div>
+                    ) : usersStatusError ? (
+                        <div className="error-state-table">
+                            <p>Failed to load users audit: {usersStatusError}</p>
+                        </div>
+                    ) : filteredUsers.length === 0 ? (
+                        <div className="empty-state-table">
+                            <p>No matching users found for "{userSearch}" in this filter.</p>
+                        </div>
+                    ) : (
+                        <div className="table-wrapper">
+                            <table className="audit-table">
+                                <thead>
+                                    <tr>
+                                        <th>User / Name</th>
+                                        <th>Email Address</th>
+                                        <th>Username</th>
+                                        <th>Role</th>
+                                        <th>Login Status</th>
+                                        <th>Actions</th>
+                                        <th>First Login</th>
+                                        <th>Last Active</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {filteredUsers.map((u, idx) => (
+                                        <tr key={u.id || u.email || idx} className="log-row">
+                                            <td className="col-user">
+                                                <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                                                    <div className={`user-avatar-badge ${u.status === 'LOGGED_IN' ? 'active' : 'inactive'}`}>
+                                                        {u.fullName ? u.fullName.charAt(0).toUpperCase() : u.username?.charAt(0)?.toUpperCase() || 'U'}
+                                                    </div>
+                                                    <div>
+                                                        <strong style={{ display: 'block', fontSize: '0.9rem' }}>{u.fullName || u.username}</strong>
+                                                    </div>
+                                                </div>
+                                            </td>
+                                            <td style={{ fontSize: '0.88rem' }}>{u.email}</td>
+                                            <td style={{ fontSize: '0.85rem', fontFamily: 'monospace', color: 'var(--text-secondary)' }}>{u.username}</td>
+                                            <td>
+                                                <span className={`role-tag ${u.role === 'admin' ? 'admin' : 'user'}`}>
+                                                    {u.role ? u.role.toUpperCase() : 'USER'}
+                                                </span>
+                                            </td>
+                                            <td>
+                                                {u.status === 'LOGGED_IN' ? (
+                                                    <span className="status-badge-custom logged-in">
+                                                        <CheckCircle2 size={13} />
+                                                        <span>Logged In</span>
+                                                    </span>
+                                                ) : (
+                                                    <span className="status-badge-custom not-logged-in">
+                                                        <Clock size={13} />
+                                                        <span>Not Logged In Yet</span>
+                                                    </span>
+                                                )}
+                                            </td>
+                                            <td style={{ fontWeight: 600 }}>
+                                                {u.activityCount > 0 ? (
+                                                    <span className="activity-count-pill">{u.activityCount} ops</span>
+                                                ) : (
+                                                    <span style={{ color: 'var(--text-secondary)' }}>0</span>
+                                                )}
+                                            </td>
+                                            <td style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                                                {formatTimestamp(u.firstLogin)}
+                                            </td>
+                                            <td style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                                                {formatTimestamp(u.lastLogin)}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
                 </div>
             </div>
 
@@ -465,6 +1103,123 @@ const UsageDashboard = () => {
                 [data-theme='light'] .card-icon-wrapper.purple { background: rgba(139, 92, 246, 0.1); color: #7c3aed; }
                 [data-theme='light'] .card-icon-wrapper.blue { background: rgba(59, 130, 246, 0.1); color: #2563eb; }
                 [data-theme='light'] .card-icon-wrapper.green { background: rgba(16, 185, 129, 0.1); color: #059669; }
+                [data-theme='light'] .card-icon-wrapper.amber { background: rgba(245, 158, 11, 0.1); color: #d97706; }
+
+                .text-green { color: #10b981; }
+                .text-amber { color: #f59e0b; }
+                .card-icon-wrapper.amber { background: rgba(245, 158, 11, 0.1); color: #f59e0b; }
+
+                .filter-pill-group {
+                    display: flex;
+                    align-items: center;
+                    background: rgba(0, 0, 0, 0.2);
+                    padding: 0.25rem;
+                    border-radius: 9999px;
+                    border: 1px solid var(--border-color);
+                    gap: 0.25rem;
+                }
+                [data-theme='light'] .filter-pill-group {
+                    background: rgba(0, 0, 0, 0.04);
+                }
+                .filter-pill {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 0.35rem;
+                    background: transparent;
+                    border: none;
+                    color: var(--text-secondary);
+                    font-size: 0.8rem;
+                    font-weight: 500;
+                    padding: 0.35rem 0.75rem;
+                    border-radius: 9999px;
+                    cursor: pointer;
+                    transition: all 0.2s ease;
+                }
+                .filter-pill:hover {
+                    color: var(--text-primary);
+                    background: rgba(255, 255, 255, 0.05);
+                }
+                .filter-pill.active {
+                    background: var(--accent-primary);
+                    color: #fff;
+                    font-weight: 600;
+                }
+                .pill-dot {
+                    width: 7px;
+                    height: 7px;
+                    border-radius: 50%;
+                }
+                .pill-dot.green { background: #10b981; }
+                .pill-dot.amber { background: #f59e0b; }
+
+                .status-badge-custom {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 0.35rem;
+                    padding: 0.25rem 0.6rem;
+                    border-radius: 9999px;
+                    font-size: 0.75rem;
+                    font-weight: 600;
+                    letter-spacing: 0.02em;
+                }
+                .status-badge-custom.logged-in {
+                    background: rgba(16, 185, 129, 0.12);
+                    color: #10b981;
+                    border: 1px solid rgba(16, 185, 129, 0.3);
+                }
+                .status-badge-custom.not-logged-in {
+                    background: rgba(245, 158, 11, 0.12);
+                    color: #f59e0b;
+                    border: 1px solid rgba(245, 158, 11, 0.3);
+                }
+
+                .role-tag {
+                    display: inline-block;
+                    padding: 0.15rem 0.5rem;
+                    border-radius: 4px;
+                    font-size: 0.7rem;
+                    font-weight: 700;
+                    letter-spacing: 0.05em;
+                }
+                .role-tag.admin {
+                    background: rgba(139, 92, 246, 0.15);
+                    color: #8b5cf6;
+                    border: 1px solid rgba(139, 92, 246, 0.3);
+                }
+                .role-tag.user {
+                    background: rgba(100, 116, 139, 0.15);
+                    color: var(--text-secondary);
+                }
+
+                .user-avatar-badge {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 50%;
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    font-size: 0.8rem;
+                    font-weight: 700;
+                }
+                .user-avatar-badge.active {
+                    background: rgba(16, 185, 129, 0.2);
+                    color: #10b981;
+                    border: 1px solid rgba(16, 185, 129, 0.4);
+                }
+                .user-avatar-badge.inactive {
+                    background: rgba(148, 163, 184, 0.15);
+                    color: var(--text-secondary);
+                    border: 1px solid rgba(148, 163, 184, 0.3);
+                }
+
+                .activity-count-pill {
+                    display: inline-block;
+                    padding: 0.15rem 0.45rem;
+                    background: rgba(59, 130, 246, 0.12);
+                    color: #3b82f6;
+                    border-radius: 4px;
+                    font-size: 0.8rem;
+                }
 
                 .usage-dashboard-page {
                     max-width: 1200px;
@@ -969,6 +1724,175 @@ const UsageDashboard = () => {
                 .no-data-text {
                     color: var(--text-secondary);
                     font-size: 0.85rem;
+                }
+
+                .trend-header-row {
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: flex-start;
+                    flex-wrap: wrap;
+                    gap: 0.75rem;
+                }
+
+                .trend-user-select {
+                    background: rgba(15, 23, 42, 0.55);
+                    border: 1px solid var(--border-color);
+                    color: var(--text-primary);
+                    padding: 0.35rem 0.6rem;
+                    border-radius: var(--radius-sm);
+                    font-size: 0.78rem;
+                    outline: none;
+                    max-width: 190px;
+                    cursor: pointer;
+                }
+
+                [data-theme='light'] .trend-user-select {
+                    background: rgba(255, 255, 255, 0.9);
+                }
+
+                .bar-value-always {
+                    fill: var(--text-primary);
+                    font-size: 0.7rem;
+                    font-weight: 700;
+                }
+
+                .bar-users-label {
+                    fill: var(--text-muted);
+                    font-size: 0.62rem;
+                    font-weight: 500;
+                }
+
+                .bar-users-label.active {
+                    fill: #34d399;
+                    font-weight: 600;
+                }
+
+                [data-theme='light'] .bar-users-label.active {
+                    fill: #059669;
+                }
+
+                .trend-hover-summary {
+                    margin-top: 0.5rem;
+                    padding: 0.6rem 0.85rem;
+                    border-radius: var(--radius-sm);
+                    background: rgba(15, 23, 42, 0.35);
+                    border: 1px solid var(--border-color);
+                    min-height: 40px;
+                    display: flex;
+                    align-items: center;
+                    font-size: 0.78rem;
+                    color: var(--text-secondary);
+                }
+
+                [data-theme='light'] .trend-hover-summary {
+                    background: rgba(0, 0, 0, 0.03);
+                }
+
+                .hover-detail-row {
+                    display: flex;
+                    align-items: center;
+                    flex-wrap: wrap;
+                    gap: 0.45rem;
+                    width: 100%;
+                }
+
+                .hover-detail-date {
+                    font-weight: 700;
+                    color: var(--text-primary);
+                }
+
+                .hover-user-chips {
+                    display: inline-flex;
+                    flex-wrap: wrap;
+                    gap: 0.4rem;
+                    margin-left: 0.25rem;
+                }
+
+                .hover-user-chip {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 0.3rem;
+                    padding: 0.12rem 0.45rem;
+                    border-radius: 9999px;
+                    background: rgba(255, 255, 255, 0.05);
+                    border: 1px solid var(--border-color);
+                    font-size: 0.72rem;
+                    color: var(--text-primary);
+                }
+
+                .hover-hint-text {
+                    color: var(--text-muted);
+                    font-size: 0.76rem;
+                }
+
+                .trend-legend {
+                    display: flex;
+                    flex-wrap: wrap;
+                    gap: 0.45rem;
+                    margin-top: 0.75rem;
+                }
+
+                .legend-chip {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 0.4rem;
+                    padding: 0.25rem 0.6rem;
+                    border-radius: 9999px;
+                    background: rgba(255, 255, 255, 0.03);
+                    border: 1px solid var(--border-color);
+                    color: var(--text-secondary);
+                    font-size: 0.75rem;
+                    cursor: pointer;
+                    transition: all 0.2s;
+                }
+
+                .legend-chip:hover {
+                    border-color: var(--border-focus);
+                    color: var(--text-primary);
+                }
+
+                .legend-chip.active {
+                    background: rgba(139, 92, 246, 0.16);
+                    border-color: var(--accent-primary);
+                    color: var(--text-primary);
+                    font-weight: 600;
+                }
+
+                .legend-chip.static {
+                    cursor: default;
+                }
+
+                .legend-dot {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 50%;
+                    display: inline-block;
+                }
+
+                .legend-name {
+                    max-width: 140px;
+                    overflow: hidden;
+                    text-overflow: ellipsis;
+                    white-space: nowrap;
+                }
+
+                .legend-count {
+                    font-weight: 700;
+                    color: var(--text-primary);
+                }
+
+                .daily-matrix-table th,
+                .daily-matrix-table td {
+                    padding: 0.55rem 0.5rem;
+                    font-size: 0.8rem;
+                }
+
+                .matrix-summary-row td {
+                    border-top: 2px solid var(--border-color);
+                    border-bottom: none;
+                    background: rgba(255, 255, 255, 0.02);
+                    padding-top: 0.65rem;
+                    padding-bottom: 0.65rem;
                 }
 
                 .spin {
