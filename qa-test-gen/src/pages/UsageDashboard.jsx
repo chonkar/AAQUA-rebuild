@@ -30,7 +30,8 @@ const UsageDashboard = () => {
     const [summaryError, setSummaryError] = useState(null);
 
     // Daily user-wise trend controls
-    const [trendView, setTrendView] = useState('chart'); // 'chart' | 'table'
+    const [trendView, setTrendView] = useState('users'); // 'users' | 'actions' | 'table'
+    const [trendDays, setTrendDays] = useState(7); // 5 | 7 | 14 | 30
     const [selectedTrendUser, setSelectedTrendUser] = useState('all');
     const [hoveredDayKey, setHoveredDayKey] = useState(null);
 
@@ -55,12 +56,12 @@ const UsageDashboard = () => {
 
     const API_PREFIX = import.meta.env.BASE_URL.replace(/\/$/, '');
 
-    const fetchSummary = async () => {
+    const fetchSummary = async (daysOverride = trendDays) => {
         setSummaryLoading(true);
         setSummaryError(null);
         try {
             const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-            const res = await fetch(`${API_PREFIX}/api/admin/usage/summary?tz=${encodeURIComponent(tz)}`, {
+            const res = await fetch(`${API_PREFIX}/api/admin/usage/summary?days=${daysOverride}&tz=${encodeURIComponent(tz)}`, {
                 headers: {
                     'Authorization': `Bearer ${token}`
                 }
@@ -125,14 +126,22 @@ const UsageDashboard = () => {
     };
 
     const handleRefreshAll = () => {
-        fetchSummary();
+        fetchSummary(trendDays);
         fetchLogs(logsPage, activeSearch);
         fetchUsersStatus();
     };
 
+    const handleTrendDaysChange = (newDays) => {
+        setTrendDays(newDays);
+        setHoveredDayKey(null);
+        if (token) {
+            fetchSummary(newDays);
+        }
+    };
+
     useEffect(() => {
         if (token) {
-            fetchSummary();
+            fetchSummary(trendDays);
             fetchLogs(1, '');
             fetchUsersStatus();
         }
@@ -215,10 +224,10 @@ const UsageDashboard = () => {
         });
     };
 
-    // Build structured 7-day user-wise trend dataset
+    // Build structured N-day user-wise trend dataset
     const dailyTrendData = useMemo(() => {
         const days = [];
-        for (let i = 6; i >= 0; i--) {
+        for (let i = trendDays - 1; i >= 0; i--) {
             const d = new Date();
             d.setDate(d.getDate() - i);
             days.push({
@@ -244,10 +253,14 @@ const UsageDashboard = () => {
                     username: row.username || '',
                     displayName,
                     total: 0,
+                    activeDays: 0,
                     byDay: {}
                 });
             }
             const userEntry = userMap.get(email);
+            if (!userEntry.byDay[row.dateKey]) {
+                userEntry.activeDays += 1;
+            }
             userEntry.byDay[row.dateKey] = (userEntry.byDay[row.dateKey] || 0) + count;
             userEntry.total += count;
         });
@@ -285,11 +298,10 @@ const UsageDashboard = () => {
             } else {
                 const topEmails = new Set(chartUserList.map(u => u.email));
                 const mainSegments = activeEntries.filter(e => topEmails.has(e.email));
-                const otherCount = activeEntries
-                    .filter(e => !topEmails.has(e.email))
-                    .reduce((acc, e) => acc + e.count, 0);
-                segments = otherCount > 0
-                    ? [...mainSegments, { email: '__others__', displayName: 'Other users', color: '#64748b', count: otherCount }]
+                const otherEntries = activeEntries.filter(e => !topEmails.has(e.email));
+                const otherCount = otherEntries.reduce((acc, e) => acc + e.count, 0);
+                segments = otherEntries.length > 0
+                    ? [...mainSegments, { email: '__others__', displayName: `${otherEntries.length} other users`, color: '#64748b', count: otherCount, userCount: otherEntries.length }]
                     : mainSegments;
             }
 
@@ -315,11 +327,11 @@ const UsageDashboard = () => {
             dayColumns,
             totalWeekActions
         };
-    }, [summary, selectedTrendUser]);
+    }, [summary, selectedTrendUser, trendDays]);
 
     const handleExportDailyTrendCsv = () => {
         if (!dailyTrendData.users.length) return;
-        const headers = ['User', 'Email', ...dailyTrendData.days.map(d => d.dateKey), '7-Day Total'];
+        const headers = ['User', 'Email', ...dailyTrendData.days.map(d => d.dateKey), `${trendDays}-Day Total`];
         const rows = [headers.join(',')];
 
         dailyTrendData.users.forEach(u => {
@@ -332,7 +344,7 @@ const UsageDashboard = () => {
         });
 
         rows.push([
-            '"Active People / Day"',
+            '"People Logged In / Day"',
             '""',
             ...dailyTrendData.dayColumns.map(d => d.activeUserCount),
             dailyTrendData.users.length
@@ -349,36 +361,46 @@ const UsageDashboard = () => {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `aaqua_daily_user_usage_7d_${toLocalDateKey(new Date())}.csv`;
+        a.download = `aaqua_daily_user_usage_${trendDays}d_${toLocalDateKey(new Date())}.csv`;
         a.click();
         URL.revokeObjectURL(url);
     };
 
-    // Render stacked user-wise bar chart using SVG
+    // Render stacked user-wise bar chart using SVG ('users' = daily people logged in, 'actions' = daily interactions)
     const renderTrendChart = () => {
         if (!summary) return null;
 
         const { dayColumns, chartUserList, hasOtherUsers, users } = dailyTrendData;
-        const maxVal = Math.max(...dayColumns.map(t => t.totalCount), 5) || 5;
+        const isPeopleMode = trendView === 'users';
+        const numDays = Math.max(dayColumns.length, 1);
+
+        const maxVal = isPeopleMode
+            ? Math.max(...dayColumns.map(t => t.activeUserCount), 3)
+            : (Math.max(...dayColumns.map(t => t.totalCount), 5) || 5);
+
         const chartHeight = 155;
         const topPadding = 32;
-        const chartWidth = 540;
+        const chartWidth = 560;
         const paddingLeft = 42;
         const paddingRight = 20;
         const availableWidth = chartWidth - paddingLeft - paddingRight;
-        const barWidth = 34;
-        const gap = (availableWidth - (7 * barWidth)) / 8;
+        const slotWidth = availableWidth / numDays;
+        const barWidth = Math.min(36, Math.max(10, Math.floor(slotWidth * 0.56)));
+        const labelStep = numDays <= 10 ? 1 : numDays <= 16 ? 2 : 5;
 
         const hoveredDay = hoveredDayKey ? dayColumns.find(d => d.dateKey === hoveredDayKey) : null;
 
         return (
             <div style={{ width: '100%', position: 'relative' }}>
-                <div className="chart-container-inner" style={{ maxWidth: '580px', margin: '0 auto', width: '100%' }}>
-                    <svg viewBox="0 0 540 245" className="trend-svg" style={{ width: '100%', height: 'auto', display: 'block' }}>
+                <div className="chart-container-inner" style={{ maxWidth: '620px', margin: '0 auto', width: '100%' }}>
+                    <svg viewBox="0 0 560 245" className="trend-svg" style={{ width: '100%', height: 'auto', display: 'block' }}>
                         {/* Y Axis Grid Lines */}
                         {[0, 0.25, 0.5, 0.75, 1].map((pct, i) => {
                             const yVal = chartHeight * (1 - pct) + topPadding;
-                            const labelVal = Math.round(maxVal * pct);
+                            const rawLabel = maxVal * pct;
+                            const labelVal = isPeopleMode
+                                ? (Number.isInteger(rawLabel) ? rawLabel : Math.round(rawLabel * 10) / 10)
+                                : Math.round(rawLabel);
                             return (
                                 <g key={i} className="grid-line-group">
                                     <line x1={paddingLeft} y1={yVal} x2={chartWidth - paddingRight} y2={yVal} className="grid-line" />
@@ -389,12 +411,14 @@ const UsageDashboard = () => {
 
                         {/* Stacked Bars */}
                         {dayColumns.map((day, idx) => {
-                            const x = paddingLeft + gap + idx * (barWidth + gap);
+                            const x = paddingLeft + idx * slotWidth + (slotWidth - barWidth) / 2;
                             const isHovered = hoveredDayKey === day.dateKey;
                             let currentY = chartHeight + topPadding;
 
-                            const totalHeight = (day.totalCount / maxVal) * chartHeight;
+                            const barMetricVal = isPeopleMode ? day.activeUserCount : day.totalCount;
+                            const totalHeight = (barMetricVal / maxVal) * chartHeight;
                             const topY = chartHeight + topPadding - totalHeight;
+                            const showXLabel = idx % labelStep === 0 || idx === numDays - 1;
 
                             return (
                                 <g
@@ -406,12 +430,12 @@ const UsageDashboard = () => {
                                 >
                                     {/* Invisible full-height hover column target */}
                                     <rect
-                                        x={x - 8}
+                                        x={paddingLeft + idx * slotWidth}
                                         y={topPadding - 10}
-                                        width={barWidth + 16}
+                                        width={slotWidth}
                                         height={chartHeight + 55}
                                         fill={isHovered ? 'rgba(255, 255, 255, 0.04)' : 'transparent'}
-                                        rx="6"
+                                        rx="4"
                                     />
 
                                     {day.segments.length === 0 ? (
@@ -425,7 +449,8 @@ const UsageDashboard = () => {
                                         />
                                     ) : (
                                         day.segments.map((seg, sIdx) => {
-                                            const segH = Math.max((seg.count / maxVal) * chartHeight, 2);
+                                            const segVal = isPeopleMode ? (seg.userCount || 1) : seg.count;
+                                            const segH = Math.max((segVal / maxVal) * chartHeight, 2);
                                             currentY -= segH;
                                             const isTop = sIdx === day.segments.length - 1;
                                             return (
@@ -445,28 +470,34 @@ const UsageDashboard = () => {
                                         })
                                     )}
 
-                                    {day.totalCount > 0 && (
+                                    {barMetricVal > 0 && (numDays <= 14 || isHovered) && (
                                         <text
                                             x={x + barWidth / 2}
                                             y={topY - 7}
                                             textAnchor="middle"
                                             className="bar-value-always"
                                         >
-                                            {day.totalCount}
+                                            {barMetricVal}
                                         </text>
                                     )}
 
-                                    <text x={x + barWidth / 2} y={chartHeight + topPadding + 18} textAnchor="middle" className="bar-label">
-                                        {day.shortLabel}
-                                    </text>
-                                    <text
-                                        x={x + barWidth / 2}
-                                        y={chartHeight + topPadding + 33}
-                                        textAnchor="middle"
-                                        className={day.activeUserCount > 0 ? 'bar-users-label active' : 'bar-users-label'}
-                                    >
-                                        {day.activeUserCount} {day.activeUserCount === 1 ? 'user' : 'users'}
-                                    </text>
+                                    {showXLabel && (
+                                        <text x={x + barWidth / 2} y={chartHeight + topPadding + 18} textAnchor="middle" className="bar-label">
+                                            {day.shortLabel}
+                                        </text>
+                                    )}
+                                    {numDays <= 10 && (
+                                        <text
+                                            x={x + barWidth / 2}
+                                            y={chartHeight + topPadding + 33}
+                                            textAnchor="middle"
+                                            className={day.activeUserCount > 0 ? 'bar-users-label active' : 'bar-users-label'}
+                                        >
+                                            {isPeopleMode
+                                                ? `${day.totalCount} ops`
+                                                : `${day.activeUserCount} ${day.activeUserCount === 1 ? 'user' : 'users'}`}
+                                        </text>
+                                    )}
                                 </g>
                             );
                         })}
@@ -478,8 +509,8 @@ const UsageDashboard = () => {
                     {hoveredDay ? (
                         <div className="hover-detail-row">
                             <span className="hover-detail-date">{hoveredDay.fullLabel}:</span>
-                            <strong>{hoveredDay.activeUserCount} {hoveredDay.activeUserCount === 1 ? 'person' : 'people'}</strong>
-                            <span>({hoveredDay.totalCount} interactions)</span>
+                            <strong>{hoveredDay.activeUserCount} {hoveredDay.activeUserCount === 1 ? 'person' : 'people'} logged in</strong>
+                            <span>({hoveredDay.totalCount} actions)</span>
                             {hoveredDay.userEntries.length > 0 && (
                                 <span className="hover-user-chips">
                                     {hoveredDay.userEntries.map(u => (
@@ -493,7 +524,7 @@ const UsageDashboard = () => {
                         </div>
                     ) : (
                         <span className="hover-hint-text">
-                            Hover over any day bar to see the exact user-by-user breakdown, or click a user below to filter.
+                            Hover over any day bar to see who logged in that day, or click a user below to filter.
                         </span>
                     )}
                 </div>
@@ -509,11 +540,13 @@ const UsageDashboard = () => {
                                     type="button"
                                     className={`legend-chip ${active ? 'active' : ''}`}
                                     onClick={() => setSelectedTrendUser(active ? 'all' : u.email)}
-                                    title={`${u.email} — Click to filter chart`}
+                                    title={`${u.email} — Active ${u.activeDays} day(s), ${u.total} actions. Click to filter chart`}
                                 >
                                     <span className="legend-dot" style={{ background: u.color }} />
                                     <span className="legend-name">{u.displayName}</span>
-                                    <span className="legend-count">{u.total}</span>
+                                    <span className="legend-count">
+                                        {isPeopleMode ? `${u.activeDays}d` : u.total}
+                                    </span>
                                 </button>
                             );
                         })}
@@ -536,7 +569,7 @@ const UsageDashboard = () => {
             : users.filter(u => u.email === selectedTrendUser);
 
         if (visibleUsers.length === 0) {
-            return <p className="no-data-text" style={{ textAlign: 'center', margin: '2rem 0' }}>No user interactions recorded in the last 7 days.</p>;
+            return <p className="no-data-text" style={{ textAlign: 'center', margin: '2rem 0' }}>No user interactions recorded in the last {trendDays} days.</p>;
         }
 
         return (
@@ -548,7 +581,7 @@ const UsageDashboard = () => {
                             {days.map(d => (
                                 <th key={d.dateKey} style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>{d.shortLabel}</th>
                             ))}
-                            <th style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>7d Total</th>
+                            <th style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{trendDays}d Total</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -686,12 +719,12 @@ const UsageDashboard = () => {
 
             {/* Visual Analytics Rows */}
             <div className="analytics-grid">
-                {/* Daily Activity Chart */}
+                {/* Daily Activity & Logins Chart */}
                 <div className="analytics-card glass-panel flex-grow-2">
                     <div className="analytics-card-header trend-header-row">
                         <div>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
-                                <h4 style={{ margin: 0 }}>Daily System Interaction Trend (7 Days)</h4>
+                                <h4 style={{ margin: 0 }}>Daily Logins & Usage Trend ({trendDays} Days)</h4>
                                 {!summaryLoading && dailyTrendData.users.length > 0 && (
                                     <span className="status-badge-custom logged-in" style={{ fontSize: '0.72rem', padding: '0.15rem 0.55rem' }}>
                                         {dailyTrendData.users.length} active {dailyTrendData.users.length === 1 ? 'person' : 'people'}
@@ -699,17 +732,33 @@ const UsageDashboard = () => {
                                 )}
                             </div>
                             <p style={{ margin: '0.25rem 0 0', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                                Daily usage broken down by user and how many people used the system each day.
+                                See how many people logged in each day and each person&apos;s daily usage.
                             </p>
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                            {/* Day window selector: 5, 7, 14, 30 days */}
+                            <div className="filter-pill-group">
+                                {[5, 7, 14, 30].map(d => (
+                                    <button
+                                        key={d}
+                                        type="button"
+                                        className={`filter-pill ${trendDays === d ? 'active' : ''}`}
+                                        onClick={() => handleTrendDaysChange(d)}
+                                        style={{ padding: '0.25rem 0.55rem', fontSize: '0.75rem' }}
+                                        title={`Show last ${d} days`}
+                                    >
+                                        {d}D
+                                    </button>
+                                ))}
+                            </div>
+
                             {dailyTrendData.users.length > 0 && (
                                 <select
                                     className="trend-user-select"
                                     value={selectedTrendUser}
                                     onChange={(e) => setSelectedTrendUser(e.target.value)}
-                                    title="Filter 7-day trend by user"
+                                    title={`Filter ${trendDays}-day trend by user`}
                                 >
                                     <option value="all">All Users ({dailyTrendData.users.length})</option>
                                     {dailyTrendData.users.map(u => (
@@ -723,12 +772,21 @@ const UsageDashboard = () => {
                             <div className="filter-pill-group">
                                 <button
                                     type="button"
-                                    className={`filter-pill ${trendView === 'chart' ? 'active' : ''}`}
-                                    onClick={() => setTrendView('chart')}
-                                    title="Stacked bar chart by user"
+                                    className={`filter-pill ${trendView === 'users' ? 'active' : ''}`}
+                                    onClick={() => setTrendView('users')}
+                                    title="Daily count of people logged in"
+                                >
+                                    <Users size={13} />
+                                    <span>People Logged In</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    className={`filter-pill ${trendView === 'actions' ? 'active' : ''}`}
+                                    onClick={() => setTrendView('actions')}
+                                    title="Stacked daily interactions by user"
                                 >
                                     <BarChart3 size={13} />
-                                    <span>Chart</span>
+                                    <span>Interactions</span>
                                 </button>
                                 <button
                                     type="button"
@@ -746,7 +804,7 @@ const UsageDashboard = () => {
                                     type="button"
                                     className="btn btn-secondary"
                                     onClick={handleExportDailyTrendCsv}
-                                    title="Export 7-day user-wise usage as CSV"
+                                    title={`Export ${trendDays}-day user-wise usage as CSV`}
                                     style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', padding: '0.35rem 0.65rem', fontSize: '0.78rem' }}
                                 >
                                     <Download size={13} />
@@ -765,10 +823,10 @@ const UsageDashboard = () => {
                             <div className="error-state-mini">
                                 <p>{summaryError}</p>
                             </div>
-                        ) : trendView === 'chart' ? (
-                            renderTrendChart()
-                        ) : (
+                        ) : trendView === 'table' ? (
                             renderDailyUserTable()
+                        ) : (
+                            renderTrendChart()
                         )}
                     </div>
                 </div>

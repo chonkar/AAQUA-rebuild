@@ -38,7 +38,10 @@ router.get('/summary', authenticateToken, requireAdminEmail(), async (req, res) 
             raw: true
         });
 
-        // Activity trends over last 7 days (grouped by local day & user)
+        // Activity trends over last N days (default 7, supports 5-90 via ?days=) grouped by local day & user
+        const rawDays = parseInt(req.query.days, 10);
+        const days = Number.isFinite(rawDays) ? Math.min(90, Math.max(1, rawDays)) : 7;
+
         let tz = 'UTC';
         if (req.query.tz && typeof req.query.tz === 'string') {
             const candidate = req.query.tz.trim();
@@ -50,14 +53,14 @@ router.get('/summary', authenticateToken, requireAdminEmail(), async (req, res) 
             }
         }
 
-        // Fetch 8 days back in UTC so any local timezone's 7-day window is completely covered
-        const sinceDate = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+        // Fetch (days + 1) days back in UTC so any local timezone's full window is completely covered
+        const sinceDate = new Date(Date.now() - (days + 1) * 24 * 60 * 60 * 1000);
 
         const queryDailyUserTrend = async (targetTz) => {
             const [rows] = await UserActivity.sequelize.query(
                 `SELECT
                     to_char(created_at AT TIME ZONE :tz, 'YYYY-MM-DD') AS "dateKey",
-                    LOWER(email) AS email,
+                    COALESCE(NULLIF(LOWER(email), ''), NULLIF(LOWER(username), ''), user_id) AS email,
                     MAX(username) AS username,
                     MAX(name) AS name,
                     COUNT(*)::int AS count
@@ -103,6 +106,7 @@ router.get('/summary', authenticateToken, requireAdminEmail(), async (req, res) 
             topUsers,
             activityTrend,
             dailyUserTrend,
+            days,
             timezone: tz
         });
     } catch (error) {
